@@ -11,6 +11,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
+from mutagen.easyid3 import EasyID3
+from mutagen.id3 import APIC, ID3, error as ID3Error
+from mutagen.mp4 import MP4, MP4Cover
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
@@ -29,7 +32,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+# --------------------------------------------------
 # SETTINGS
+# --------------------------------------------------
 
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "Downly"
 SETTINGS_FILE = APP_DIR / "settings.json"
@@ -92,12 +97,14 @@ def default_bitrate():
         return bitrate
     return "320k"
 
+
 def resource_path(relative_name):
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         base_dir = Path(sys._MEIPASS)
     else:
         base_dir = Path(__file__).resolve().parent
     return str(base_dir / relative_name)
+
 
 def looks_like_playlist_url(url):
     try:
@@ -147,7 +154,131 @@ def safe_title_from_source(source):
     return stem[:150]
 
 
+def build_metadata_dict(info, fallback_title):
+    info = info if isinstance(info, dict) else {}
+
+    title = (
+        info.get("track")
+        or info.get("title")
+        or fallback_title
+    )
+    if isinstance(title, list):
+        title = ", ".join(str(x).strip() for x in title if x)
+
+    artists = info.get("artists")
+    if isinstance(artists, list) and artists:
+        artist = ", ".join(str(x).strip() for x in artists if x)
+    else:
+        raw_artist = (
+            info.get("artist")
+            or info.get("uploader")
+            or info.get("channel")
+            or ""
+        )
+        artist = ", ".join(str(x).strip() for x in raw_artist if x) if isinstance(raw_artist, list) else str(raw_artist).strip()
+
+    album = (
+        info.get("album")
+        or info.get("playlist_title")
+        or ""
+    )
+    if isinstance(album, list):
+        album = ", ".join(str(x).strip() for x in album if x)
+
+    release_year = info.get("release_year")
+    upload_date = str(info.get("upload_date") or "").strip()
+    if release_year:
+        date = str(release_year).strip()
+    elif len(upload_date) >= 4 and upload_date[:4].isdigit():
+        date = upload_date[:4]
+    else:
+        date = ""
+
+    genres = info.get("genres")
+    if isinstance(genres, list) and genres:
+        genre = ", ".join(str(x).strip() for x in genres if x)
+    else:
+        raw_genre = info.get("genre") or ""
+        genre = ", ".join(str(x).strip() for x in raw_genre if x) if isinstance(raw_genre, list) else str(raw_genre).strip()
+
+    return {
+        "title": str(title).strip(),
+        "artist": artist,
+        "album": str(album).strip(),
+        "date": date,
+        "genre": genre,
+    }
+
+
+def apply_mutagen_metadata(file_path, metadata, cover_jpg=None):
+    path = Path(file_path)
+    meta = metadata or {}
+    ext = path.suffix.lower()
+
+    title = (meta.get("title") or "").strip()
+    artist = (meta.get("artist") or "").strip()
+    album = (meta.get("album") or "").strip()
+    date = (meta.get("date") or "").strip()
+    genre = (meta.get("genre") or "").strip()
+
+    cover_bytes = None
+    if cover_jpg and Path(cover_jpg).is_file() and Path(cover_jpg).stat().st_size > 0:
+        cover_bytes = Path(cover_jpg).read_bytes()
+
+    if ext == ".mp3":
+        try:
+            audio = EasyID3(str(path))
+        except ID3Error:
+            id3 = ID3()
+            id3.save(str(path))
+            audio = EasyID3(str(path))
+
+        if title:
+            audio["title"] = [title]
+        if artist:
+            audio["artist"] = [artist]
+        if album:
+            audio["album"] = [album]
+        if date:
+            audio["date"] = [date]
+        if genre:
+            audio["genre"] = [genre]
+        audio.save(v2_version=3)
+
+        if cover_bytes:
+            id3 = ID3(str(path))
+            id3.delall("APIC")
+            id3.add(
+                APIC(
+                    encoding=3,
+                    mime="image/jpeg",
+                    type=3,
+                    desc="Cover",
+                    data=cover_bytes,
+                )
+            )
+            id3.save(v2_version=3)
+
+    elif ext == ".mp4":
+        video = MP4(str(path))
+        if title:
+            video["\xa9nam"] = [title]
+        if artist:
+            video["\xa9ART"] = [artist]
+        if album:
+            video["\xa9alb"] = [album]
+        if date:
+            video["\xa9day"] = [date]
+        if genre:
+            video["\xa9gen"] = [genre]
+        if cover_bytes:
+            video["covr"] = [MP4Cover(cover_bytes, imageformat=MP4Cover.FORMAT_JPEG)]
+        video.save()
+
+
+# --------------------------------------------------
 # COMPLETION POPUP DIALOG
+# --------------------------------------------------
 
 
 class CompletedPopupDialog(QDialog):
@@ -235,7 +366,9 @@ class CompletedPopupDialog(QDialog):
         self.copy_btn.setText("Copied")
 
 
+# --------------------------------------------------
 # FFMPEG / FFPROBE
+# --------------------------------------------------
 
 
 def _terminate_process(proc):
@@ -453,6 +586,7 @@ def build_mp4_output(
     ffprobe_path,
     cancel_check=None,
     active_proc_holder=None,
+    metadata=None,
 ):
     streams = inspect_media(source, ffprobe_path=ffprobe_path)
     if not any(is_real_video_stream(s) for s in streams):
@@ -504,6 +638,7 @@ def build_mp4_output(
                 active_proc_holder=active_proc_holder,
             )
             if has_streams(output, video=True, audio=True, ffprobe_path=ffprobe_path):
+                apply_mutagen_metadata(output, metadata, cover_jpg=jpg if has_cover else None)
                 return output
             output.unlink(missing_ok=True)
         except DownloadCancelledError:
@@ -559,6 +694,8 @@ def build_mp4_output(
 
     if not has_streams(output, video=True, audio=True, ffprobe_path=ffprobe_path):
         raise RuntimeError("Converted MP4 is missing valid video or audio streams.")
+
+    apply_mutagen_metadata(output, metadata, cover_jpg=jpg if has_cover else None)
     return output
 
 
@@ -573,6 +710,7 @@ def build_mp3_output(
     ffprobe_path,
     cancel_check=None,
     active_proc_holder=None,
+    metadata=None,
 ):
     title = safe_title_from_source(source)
     has_cover = bool(jpg and jpg.is_file() and jpg.stat().st_size > 0)
@@ -628,10 +766,14 @@ def build_mp3_output(
         for s in streams
     ):
         raise RuntimeError(f"MP3 verification failed for {title}.")
+
+    apply_mutagen_metadata(output, metadata, cover_jpg=jpg if has_cover else None)
     return output
 
 
+# --------------------------------------------------
 # URL CHECKER
+# --------------------------------------------------
 
 
 class URLChecker(QThread):
@@ -672,7 +814,9 @@ class URLChecker(QThread):
             self.result.emit(self.url, False, False, 0, str(error))
 
 
+# --------------------------------------------------
 # DOWNLOAD WORKER
+# --------------------------------------------------
 
 
 class DownloadWorker(QThread):
@@ -909,6 +1053,31 @@ class DownloadWorker(QThread):
                 return path
         return None
 
+    @classmethod
+    def find_info_dict(cls, work_dir, video_id, root_info):
+        if video_id:
+            for path in sorted(work_dir.iterdir(), key=lambda p: p.name.lower()):
+                if not path.is_file() or path.suffix.lower() != ".json":
+                    continue
+                if f"___{video_id}___" in path.name or path.name.startswith(f"{video_id}___"):
+                    try:
+                        data = json.loads(path.read_text(encoding="utf-8"))
+                        if isinstance(data, dict):
+                            return data
+                    except Exception:
+                        pass
+
+        if isinstance(root_info, dict):
+            entries = root_info.get("entries")
+            if isinstance(entries, list) and video_id:
+                for entry in entries:
+                    if isinstance(entry, dict) and str(entry.get("id") or "") == str(video_id):
+                        return entry
+            if "entries" not in root_info:
+                return root_info
+
+        return {}
+
     def download_options(self, work_dir, ffmpeg_path):
         if self.file_type == "MP3":
             format_selector = "bestaudio[ext=m4a]/bestaudio/best"
@@ -936,6 +1105,7 @@ class DownloadWorker(QThread):
             "http_chunk_size": 1048576,
             "progress_hooks": [self.progress_hook],
             "writethumbnail": True,
+            "writeinfojson": True,
             "windowsfilenames": True,
         }
 
@@ -986,6 +1156,7 @@ class DownloadWorker(QThread):
         final_files,
         ffmpeg_path,
         ffprobe_path,
+        metadata=None,
     ):
         self._check_cancelled()
 
@@ -1013,6 +1184,7 @@ class DownloadWorker(QThread):
                     ffprobe_path=ffprobe_path,
                     cancel_check=self.is_cancelled,
                     active_proc_holder=self._active_proc,
+                    metadata=metadata,
                 )
                 self._check_cancelled()
                 final_path = unique_destination(self.folder, f"{title}.mp3")
@@ -1031,6 +1203,7 @@ class DownloadWorker(QThread):
                 ffprobe_path=ffprobe_path,
                 cancel_check=self.is_cancelled,
                 active_proc_holder=self._active_proc,
+                metadata=metadata,
             )
             self._check_cancelled()
             final_path = unique_destination(self.folder, f"{title}.mp4")
@@ -1106,6 +1279,9 @@ class DownloadWorker(QThread):
             for index, source in enumerate(sources, start=1):
                 self._check_cancelled()
                 try:
+                    video_id = self.extract_video_id(source)
+                    item_info = self.find_info_dict(work_dir, video_id, info)
+                    metadata = build_metadata_dict(item_info, safe_title_from_source(source))
                     self.process_one(
                         source,
                         index,
@@ -1114,6 +1290,7 @@ class DownloadWorker(QThread):
                         final_files,
                         ffmpeg_path=ffmpeg_path,
                         ffprobe_path=ffprobe_path,
+                        metadata=metadata,
                     )
                 except DownloadCancelledError:
                     raise
@@ -1195,7 +1372,9 @@ class DownloadWorker(QThread):
                 shutil.rmtree(work_dir, ignore_errors=True)
 
 
+# --------------------------------------------------
 # MAIN WINDOW (ORIGINAL VERTICAL UI)
+# --------------------------------------------------
 
 
 class Downly(QMainWindow):
@@ -1411,7 +1590,9 @@ class Downly(QMainWindow):
         footer.setStyleSheet("color: #666666; font-size: 11px;")
         layout.addWidget(footer)
 
+    # ----------------------------------------------
     # PLAYLIST RANGE VISIBILITY
+    # ----------------------------------------------
 
     def set_playlist_range_visible(self, visible):
         self.range_label.setVisible(visible)
@@ -1421,7 +1602,9 @@ class Downly(QMainWindow):
             self.start_input.clear()
             self.end_input.clear()
 
+    # ----------------------------------------------
     # URL CHECKING
+    # ----------------------------------------------
 
     def set_indicator(self, state, message):
         colors = {
@@ -1507,7 +1690,9 @@ class Downly(QMainWindow):
             self.set_playlist_range_visible(False)
             self.set_indicator("invalid", "✕ Link could not be verified")
 
+    # ----------------------------------------------
     # FORMAT, BITRATE, AND FOLDER
+    # ----------------------------------------------
 
     def format_changed(self, value):
         is_mp4 = value == "MP4"
@@ -1529,7 +1714,9 @@ class Downly(QMainWindow):
             self.folder_input.setText(selected)
             save_settings({"folder": selected})
 
+    # ----------------------------------------------
     # DOWNLOAD & CANCEL
+    # ----------------------------------------------
 
     def _parse_range(self, is_playlist):
         if not is_playlist:
@@ -1654,7 +1841,9 @@ class Downly(QMainWindow):
         event.accept()
 
 
+# --------------------------------------------------
 # START APPLICATION
+# --------------------------------------------------
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
